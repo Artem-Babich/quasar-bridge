@@ -52,9 +52,21 @@ player_pids() {
 	done
 }
 
+panel_up() {
+	netstat -ltn 2>/dev/null | grep -qF " $SPEAKER_IP:$PORT "
+}
+
+has_address() {
+	command -v ip >/dev/null 2>&1 || return 0
+	ip -4 addr show 2>/dev/null | grep -qF "inet $SPEAKER_IP/"
+}
+
 watchdog() {
 	# Restart after a crash; a stop removes the pid file and ends the loop.
 	# The rule is checked before every start and once a minute while playing.
+	# After a reboot the player can start before Wi-Fi has an address; it then
+	# runs without the panel and never retries, so it is started again once the
+	# address is there. A panel that has opened is not checked any more.
 	while [ -f "$PIDFILE" ]; do
 		if ! firewall_ok && ! firewall_on; then
 			echo "ytm-alice: panel firewall missing, not starting" >>"$LOG"
@@ -65,11 +77,20 @@ watchdog() {
 			"$ROOT/bin/ytm-alice" serve >>"$LOG" 2>&1 &
 		child=$!
 		ticks=0
+		panel=
 		while [ -f "$PIDFILE" ] && kill -0 "$child" 2>/dev/null; do
 			ticks=$((ticks + 1))
 			if [ $((ticks % 30)) -eq 0 ] && ! firewall_ok && ! firewall_on; then
 				echo "ytm-alice: panel firewall lost, stopping the player" >>"$LOG"
 				kill "$child" 2>/dev/null
+			fi
+			if [ -z "$panel" ]; then
+				if panel_up; then
+					panel=1
+				elif [ "$ticks" -ge 5 ] && has_address; then
+					echo "ytm-alice: panel is not listening, starting the player again" >>"$LOG"
+					kill "$child" 2>/dev/null
+				fi
 			fi
 			sleep 2
 		done

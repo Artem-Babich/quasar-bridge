@@ -100,6 +100,67 @@ class InstallTest(unittest.TestCase):
             time.sleep(0.2)
         self.assertGreaterEqual(len(starts.read_text().split()), 2, "a crashed player was not started again")
 
+    def panel_starts(self, panel_opens_on_start, wait_for, seconds):
+        """Run the hook with a player whose panel opens only on the given start (0: never)."""
+        starts = self.tmp / "starts"
+        shim = self.tmp / "shim"
+        shim.mkdir(exist_ok=True)
+        opened = self.tmp / "panel-open"
+        # BusyBox netstat format, as the speaker prints it. Another listener on
+        # the port and a longer address must not pass for the panel.
+        (shim / "netstat").write_text(f"""#!/bin/sh
+echo "tcp        0      0 127.0.0.1:24721         0.0.0.0:*               LISTEN"
+echo "tcp        0      0 192.0.2.20:247210       0.0.0.0:*               LISTEN"
+[ -f {opened} ] && echo "tcp        0      0 192.0.2.20:24721        0.0.0.0:*               LISTEN"
+exit 0
+""")
+        (shim / "netstat").chmod(0o755)
+        (shim / "ip").write_text(f"""#!/bin/sh
+echo "    inet 127.0.0.1/8 scope host lo"
+[ -f {self.tmp / "no-address"} ] || echo "    inet 192.0.2.20/24 brd 192.0.2.255 scope global wlan0"
+""")
+        (shim / "ip").chmod(0o755)
+        self.addCleanup(self.run_hook, "stop", "#!/bin/sh\nexit 0\n")
+        self.run_hook("start", f"""#!/bin/sh
+[ "$1" = serve ] || exit 0
+echo x >> {starts}
+[ "$(wc -l < {starts})" -eq {panel_opens_on_start} ] && touch {opened}
+exec sleep 40
+""")
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if starts.exists() and len(starts.read_text().split()) >= wait_for:
+                break
+            time.sleep(0.2)
+        return len(starts.read_text().split())
+
+    # After a reboot the player can start before Wi-Fi gives the speaker its
+    # address. It then keeps running without the panel, the bridge gets
+    # "connection refused" and music stays broken until someone restarts it.
+    def test_player_running_without_its_panel_is_started_again_until_the_panel_opens(self):
+        self.assertEqual(self.panel_starts(panel_opens_on_start=2, wait_for=2, seconds=25), 2,
+                         "a player without a panel was left running, music stays broken")
+        self.assertIn("panel is not listening", (self.tmp / "run/ytm-alice.log").read_text())
+
+    # Without an address a restart cannot help: the player waits for Wi-Fi and
+    # is started again as soon as the address is there.
+    def test_player_without_a_panel_waits_for_the_speaker_address(self):
+        no_address = self.tmp / "no-address"
+        no_address.touch()
+        self.assertEqual(self.panel_starts(panel_opens_on_start=2, wait_for=2, seconds=16), 1,
+                         "restarted while the speaker had no address")
+        no_address.unlink()
+        starts = self.tmp / "starts"
+        deadline = time.time() + 12
+        while time.time() < deadline and len(starts.read_text().split()) < 2:
+            time.sleep(0.2)
+        self.assertEqual(len(starts.read_text().split()), 2, "not started again after the address appeared")
+
+    # A restart cuts the music, so a player whose panel is open is left alone.
+    def test_player_with_an_open_panel_is_not_restarted(self):
+        self.assertEqual(self.panel_starts(panel_opens_on_start=1, wait_for=2, seconds=25), 1,
+                         "a healthy player was restarted")
+
     def test_player_does_not_start_when_the_panel_cannot_be_protected(self):
         started = self.tmp / "started"
         self.run_hook("start", f'#!/bin/sh\n[ "$1" = serve ] && touch {started}\nexit 0\n', iptables_fails=True, check=False)
